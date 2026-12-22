@@ -325,5 +325,3 @@ with dir_:
         if st.button(rotulo, key=v["id"], use_container_width=True):
             st.query_params["av"] = v["id"]
             st.rerun()
-
-
