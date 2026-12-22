@@ -3,7 +3,9 @@
 Sobe a avaliação de acompanhamento de inauguração (PDF exportado do Sults),
 mostra a nota e se a unidade pode inaugurar, e lista as tarefas em aberto ou
 em andamento do relatório "Projeto de Implantação" (PDF exportado do Sults).
-As avaliações salvas ficam num arquivo SQLite ao lado do app.
+As avaliações salvas ficam num arquivo SQLite ao lado do app, e cada uma vira um
+PDF enviado para a pasta "Aprovações unidades" do SharePoint do Pré-Op
+(quando as credenciais estão em st.secrets["sharepoint"]).
 """
 import json
 import re
@@ -12,11 +14,16 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+import requests
 import streamlit as st
+from fpdf import FPDF
 from pypdf import PdfReader
 
 META = 90
 DB = Path(__file__).with_name("avaliacoes.db")
+# Pasta "Aprovações unidades" (site PREOP, Documentos Compartilhados)
+DRIVE_ID = "b!bLuNZ_eYxUKq-yoS5kcHSmzbrm-brzlNsRls-VU8LEUmUGC7MuleTLXe8AKYg0_H"
+PASTA_ID = "01XZVRD7VVA6Q2OB4QEFDZL23KPW2ZU6YB"
 
 
 # ---------------- Leitura dos PDFs ----------------
@@ -111,6 +118,100 @@ def busca(id_):
         return dict(r) if r else None
 
 
+# ---------------- PDF ----------------
+def _t(s) -> str:
+    """Texto seguro para a fonte padrão do PDF (Latin-1)."""
+    return str(s or "").replace("\u2013", "-").replace("\u2014", "-").encode("latin-1", "replace").decode("latin-1")
+
+
+def gerar_pdf(v: dict, pendencias, projeto) -> bytes:
+    ok = bool(v["ok"]) and not v["zerada"]
+    pdf = FPDF(format="A4")
+    pdf.set_auto_page_break(True, margin=18)
+    pdf.add_page()
+    pdf.set_fill_color(0, 168, 107)
+    pdf.rect(0, 0, 210, 6, "F")
+    pdf.set_y(16)
+    pdf.set_font("Helvetica", "B", 18)
+    pdf.cell(0, 9, _t("Liberação para inauguração"), new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("Helvetica", "", 12)
+    pdf.multi_cell(0, 6, _t(v["unidade"]), new_x="LMARGIN", new_y="NEXT")
+    pdf.ln(4)
+    pdf.set_font("Helvetica", "B", 36)
+    pdf.set_text_color(*((0, 128, 79) if ok else (176, 32, 77)))
+    pdf.cell(55, 16, _t(pct_txt(v["pct"])))
+    pdf.set_font("Helvetica", "B", 14)
+    verd = ("Avaliação zerada no Sults: não pode inaugurar" if v["zerada"]
+            else "Pode inaugurar pelo checklist" if ok else "Não atinge os 90% para inaugurar")
+    pdf.cell(0, 16, _t(verd), new_x="LMARGIN", new_y="NEXT")
+    pdf.set_text_color(0, 0, 0)
+    pdf.set_font("Helvetica", "", 10)
+    for k, x in [("Nota", f'{v["nota"]:g} de {v["max"]:g} (meta {META}%)'), ("Data da avaliação", v["data"]),
+                 ("Aplicado por", v["aplicador"]), ("CNPJ", v["cnpj"]), ("Projeto", projeto or "-")]:
+        pdf.set_font("Helvetica", "B", 10); pdf.cell(38, 6, _t(k))
+        pdf.set_font("Helvetica", "", 10); pdf.cell(0, 6, _t(x), new_x="LMARGIN", new_y="NEXT")
+    pdf.ln(6)
+    pdf.set_font("Helvetica", "B", 13)
+    n = "" if pendencias is None else f" ({len(pendencias)})"
+    pdf.cell(0, 8, _t("Pendências em aberto no Sults" + n), new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("Helvetica", "", 10)
+    if pendencias is None:
+        pdf.cell(0, 6, _t("Relatório do projeto não carregado."), new_x="LMARGIN", new_y="NEXT")
+    elif not pendencias:
+        pdf.cell(0, 6, _t("Nenhuma tarefa em aberto."), new_x="LMARGIN", new_y="NEXT")
+    for p in pendencias or []:
+        pdf.multi_cell(0, 6, _t("- " + p), new_x="LMARGIN", new_y="NEXT")
+    pdf.ln(6)
+    pdf.set_font("Helvetica", "I", 8)
+    pdf.set_text_color(110, 114, 111)
+    pdf.cell(0, 5, _t("Gerado em " + datetime.now().strftime("%d/%m/%Y %H:%M")))
+    return bytes(pdf.output())
+
+
+def nome_pdf(v: dict) -> str:
+    d = "-".join(reversed(v["data"].split("/"))) if v["data"] else datetime.now().strftime("%Y-%m-%d")
+    u = re.sub(r"[^\w\s-]", "", v["unidade"] or "Unidade").strip()[:60]
+    return f"Inauguracao - {u} - {d}.pdf"
+
+
+# ---------------- SharePoint ----------------
+def sharepoint_ok() -> bool:
+    try:
+        sp = st.secrets["sharepoint"]
+        return all(sp.get(k) for k in ("tenant_id", "client_id", "client_secret"))
+    except Exception:
+        return False
+
+
+def enviar_sharepoint(nome: str, dados: bytes) -> str:
+    sp = st.secrets["sharepoint"]
+    tok = requests.post(
+        f"https://login.microsoftonline.com/{sp['tenant_id']}/oauth2/v2.0/token",
+        data={"grant_type": "client_credentials", "client_id": sp["client_id"],
+              "client_secret": sp["client_secret"], "scope": "https://graph.microsoft.com/.default"},
+        timeout=20)
+    tok.raise_for_status()
+    url = (f"https://graph.microsoft.com/v1.0/drives/{sp.get('drive_id', DRIVE_ID)}/items/"
+           f"{sp.get('pasta_id', PASTA_ID)}:/{requests.utils.quote(nome)}:/content")
+    r = requests.put(url, data=dados, timeout=60,
+                     headers={"Authorization": "Bearer " + tok.json()["access_token"], "Content-Type": "application/pdf"})
+    if r.status_code >= 300:
+        raise RuntimeError(f"SharePoint recusou o envio ({r.status_code}): {r.text[:200]}")
+    return r.json().get("webUrl", "")
+
+
+def botoes_pdf(v: dict, pendencias, projeto, chave: str):
+    dados, nome = gerar_pdf(v, pendencias, projeto), nome_pdf(v)
+    c1, c2 = st.columns(2)
+    c1.download_button("Baixar PDF", dados, file_name=nome, mime="application/pdf", key="dl" + chave, use_container_width=True)
+    if sharepoint_ok() and c2.button("Enviar PDF ao SharePoint", key="sp" + chave, use_container_width=True):
+        try:
+            link = enviar_sharepoint(nome, dados)
+            st.success(f"PDF salvo em Aprovações unidades: {nome}" + (f" ([abrir]({link}))" if link else ""))
+        except Exception as e:
+            st.error(f"Não consegui enviar ao SharePoint: {e}")
+
+
 # ---------------- Tela ----------------
 st.set_page_config(page_title="Liberação para inauguração", page_icon="✅", layout="wide")
 st.markdown("""<style>
@@ -152,12 +253,16 @@ if ver:
     if st.button("← Todas as unidades"):
         st.query_params.clear()
         st.rerun()
+    if st.session_state.get("erro_sp"):
+        st.error("A avaliação foi salva, mas o PDF não foi para o SharePoint: " + st.session_state.pop("erro_sp"))
     if not v:
         st.error("Esta avaliação não existe mais.")
     else:
         st.title(v["unidade"] or "Unidade")
         pend = json.loads(v["pendencias"]) if v["pendencias"] else None
         resultado(v, pend, v["projeto"], datetime.fromtimestamp(v["criado"]).strftime("%d/%m/%Y %H:%M"))
+        st.divider()
+        botoes_pdf(v, pend, v["projeto"], v["id"])
     st.stop()
 
 st.title("Liberação para inauguração")
@@ -183,9 +288,20 @@ with esq:
         st.divider()
         st.markdown(f"### {av['unidade']}")
         resultado(av, proj["pendencias"] if proj else None, proj["nome"] if proj else None)
-        if st.button("Salvar avaliação", type="primary"):
-            st.query_params["av"] = salvar(av, proj)
+        rotulo = "Salvar avaliação e enviar PDF ao SharePoint" if sharepoint_ok() else "Salvar avaliação"
+        if st.button(rotulo, type="primary"):
+            id_ = salvar(av, proj)
+            if sharepoint_ok():
+                try:
+                    pend = proj["pendencias"] if proj else None
+                    enviar_sharepoint(nome_pdf(av), gerar_pdf(av, pend, proj["nome"] if proj else None))
+                    st.toast("PDF salvo na pasta Aprovações unidades")
+                except Exception as e:
+                    st.session_state["erro_sp"] = str(e)
+            st.query_params["av"] = id_
             st.rerun()
+        if not sharepoint_ok():
+            st.caption("Para enviar o PDF direto à pasta Aprovações unidades, configure o acesso ao SharePoint (veja o README).")
 
 with dir_:
     st.subheader("Unidades avaliadas")
@@ -200,3 +316,4 @@ with dir_:
         if st.button(rotulo, key=v["id"], use_container_width=True):
             st.query_params["av"] = v["id"]
             st.rerun()
+
