@@ -17,12 +17,28 @@ from pathlib import Path
 import requests
 import streamlit as st
 from fpdf import FPDF
+from PIL import Image, ImageOps
 from pypdf import PdfReader
 
 META = 90
 DB = Path(__file__).with_name("avaliacoes.db")
-# Logo oficial: coloque o arquivo logo.png (fundo transparente ou branco) ao lado do app.py
-LOGO = Path(__file__).with_name("logo.png")
+# Logo oficial, no repositório ao lado do app.py
+LOGO = Path(__file__).with_name("trigo_logo.webp")
+
+
+def carregar_logo():
+    """Abre a logo (webp, png ou jpg), põe sobre fundo branco e corta as margens vazias."""
+    if not LOGO.exists():
+        return None
+    try:
+        im = Image.open(LOGO).convert("RGBA")
+        fundo = Image.new("RGBA", im.size, (255, 255, 255, 255))
+        im = Image.alpha_composite(fundo, im).convert("RGB")
+        cinza = ImageOps.invert(im.convert("L")).point(lambda p: 255 if p > 20 else 0)
+        caixa = cinza.getbbox()
+        return im.crop(caixa) if caixa else im
+    except Exception:
+        return None
 # Pasta "Aprovações unidades" (site PREOP, Documentos Compartilhados)
 DRIVE_ID = "b!bLuNZ_eYxUKq-yoS5kcHSmzbrm-brzlNsRls-VU8LEUmUGC7MuleTLXe8AKYg0_H"
 PASTA_ID = "01XZVRD7VVA6Q2OB4QEFDZL23KPW2ZU6YB"
@@ -134,11 +150,10 @@ def gerar_pdf(v: dict, pendencias, projeto) -> bytes:
     pdf.set_fill_color(0, 168, 107)
     pdf.rect(0, 0, 210, 6, "F")
     pdf.set_y(16)
-    if LOGO.exists():
-        try:
-            pdf.image(str(LOGO), x=pdf.w - pdf.r_margin - 40, y=12, h=14, keep_aspect_ratio=True, w=40)
-        except Exception:
-            pass
+    logo = carregar_logo()
+    if logo:
+        larg = 38
+        pdf.image(logo, x=pdf.w - pdf.r_margin - larg, y=14, w=larg)
     pdf.set_font("Helvetica", "B", 18)
     pdf.cell(0, 9, _t("Liberação para inauguração"), new_x="LMARGIN", new_y="NEXT")
     pdf.set_font("Helvetica", "", 12)
@@ -272,8 +287,9 @@ if ver:
         botoes_pdf(v, pend, v["projeto"], v["id"])
     st.stop()
 
-if LOGO.exists():
-    st.image(str(LOGO), width=140)
+_logo = carregar_logo()
+if _logo:
+    st.image(_logo, width=160)
 st.title("Liberação para inauguração")
 st.caption("Suba a avaliação de acompanhamento de inauguração do Sults. A unidade precisa de 90% para inaugurar.")
 esq, dir_ = st.columns([1.1, 1], gap="large")
